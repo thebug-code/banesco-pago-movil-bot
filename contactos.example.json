@@ -1,0 +1,20 @@
+{
+  "contactos": [
+    {
+      "nombre": "Anthony Central Park",
+      "alias": ["anthony", "anthony cp"],
+      "cedula": "V12345678",
+      "banco_codigo": "0134",
+      "banco_nombre": "Banesco",
+      "telefono": "04141234567"
+    },
+    {
+      "nombre": "Luis Ramirez Bancamiga",
+      "alias": ["luis", "luis bancamiga"],
+      "cedula": "V87654321",
+      "banco_codigo": "0172",
+      "banco_nombre": "Bancamiga",
+      "telefono": "04247654321"
+    }
+  ]
+}

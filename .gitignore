@@ -1,0 +1,13 @@
+.env
+contactos.json
+data/state/
+data/comprobantes/
+data/recon/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+credentials.txt
+*.credentials
+data/
+.vscode/
