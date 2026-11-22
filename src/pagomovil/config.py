@@ -60,6 +60,8 @@ class Settings(BaseModel):
     gemini_api_key: SecretStr | None = None
     gemini_model: str = "gemini-2.5-flash"
     gemini_timeout_s: float = 60.0
+    # Notas de voz: duración máxima aceptada (las instrucciones son cortas)
+    voice_max_seconds: int = 60
     contacts_file: Path
     # Caché de los pagos frecuentes leídos de BanescoOnline
     frecuentes_file: Path
@@ -106,6 +108,7 @@ def get_settings() -> Settings:
         gemini_api_key=_optional_secret("GEMINI_API_KEY"),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
         gemini_timeout_s=float(os.getenv("GEMINI_TIMEOUT_S", "60")),
+        voice_max_seconds=int(os.getenv("VOICE_MAX_SECONDS", "60")),
         contacts_file=_path("CONTACTS_FILE", "contactos.json"),
         frecuentes_file=_path("FRECUENTES_FILE", "data/state/frecuentes.json"),
         receipts_dir=_path("RECEIPTS_DIR", "data/comprobantes"),
