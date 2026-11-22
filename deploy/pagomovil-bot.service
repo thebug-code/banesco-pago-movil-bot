@@ -1,0 +1,24 @@
+[Unit]
+Description=Bot de Pago Móvil (Telegram + BanescoOnline)
+Wants=network-online.target
+After=network-online.target
+# Si falla 5 veces en 5 min, deja de reintentar (evita bucles que molesten al banco o a Telegram)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=__PROJECT_DIR__
+Environment=PYTHONPATH=__PROJECT_DIR__/src
+Environment=PYTHONUNBUFFERED=1
+# Un servicio no tiene pantalla: el navegador debe ir oculto (prevalece sobre el .env)
+Environment=BANESCO_HEADLESS=true
+ExecStart=__PROJECT_DIR__/.venv/bin/python -m pagomovil.main
+Restart=on-failure
+RestartSec=10
+# Los archivos que cree el bot (capturas, comprobantes, caché) quedan solo para tu usuario
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
