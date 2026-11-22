@@ -8,7 +8,7 @@ en Telegram, con confirmación humana en cada pago.
 
 ## Cómo funciona
 
-1. Escribes al bot: *«Haz un pago móvil a Luis de 30 dólares a tasa BCV»* o *«paga 10 bolívares a Luis»*.
+1. Escribes **o dices por voz** al bot: *«Haz un pago móvil a Luis de 30 dólares a tasa BCV»* o *«paga 10 bolívares a Luis»*.
 2. Un LLM (Claude o Gemini) solo **interpreta el texto** y devuelve `{contacto, monto, moneda}`.
 3. El contacto se busca en `contactos.json`, luego en tus **Pagos Frecuentes** de Banesco; la tasa sale de bcv.org.ve.
 4. El bot te muestra el resumen (beneficiario, cédula, banco, tasa, USD y total en Bs) y un botón **Confirmar Pago**.
@@ -42,6 +42,18 @@ Anthropic **o** de Gemini (AI Studio, plan gratuito). Con `BANESCO_HEADLESS=true
 
 `/tasa` tasa BCV · `/sincronizar` actualizar Pagos Frecuentes · `/cancelar` abortar la espera de la clave.
 
+## Notas de voz
+
+Manda una nota de voz de Telegram (máx. `VOICE_MAX_SECONDS`, 60 s por defecto). El bot la transcribe con
+Gemini, te muestra **«🎙 Entendí: …»** para que detectes cualquier error y sigue el flujo normal con
+el resumen y el botón de confirmación.
+
+- Requiere `GEMINI_API_KEY`, aunque el intérprete sea Claude (Anthropic no transcribe audio).
+- **Privacidad:** el audio viaja a Google para transcribirse (en memoria; no se guarda en disco). Con el plan
+  gratuito, Google puede usar el contenido para mejorar sus productos. Si prefieres no enviar tu voz, usa texto.
+- **La clave dinámica solo se acepta escrita:** si mandas una nota de voz mientras el bot la espera, la
+  rechaza y la borra del chat.
+
 ## Despliegue en casa (24/7 con systemd)
 
 Pensado para un equipo siempre encendido en tu casa (PC, mini PC, Raspberry Pi): así el bot sale al banco
@@ -73,7 +85,7 @@ scripts/install_service.sh --uninstall     # quitarlo
 ## Estructura
 
 ```
-src/pagomovil/  config · models · bcv_scraper · contacts · banesco_bot · llm · main
+src/pagomovil/  config · models · bcv_scraper · contacts · banesco_bot · gemini · llm · voz · main
 scripts/        recon_banesco.py · banco_sin_vpn.sh · install_service.sh
 deploy/         unidades de systemd
 tests/
