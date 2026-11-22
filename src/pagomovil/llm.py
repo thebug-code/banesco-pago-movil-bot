@@ -12,20 +12,19 @@ productos; aquí solo viajan frases como «paga 10 bolívares a Luis».
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import re
 
 import anthropic
-import httpx
 
 from .config import Settings
+from .gemini import (  # noqa: F401  (se reexportan para el resto del paquete y las pruebas)
+    GeminiClient,
+    LLMError,
+    elegir_modelo_flash,
+    ordenar_modelos_flash,
+)
 
 log = logging.getLogger(__name__)
-
-
-class LLMError(Exception):
-    """El proveedor de LLM falló (red, cuota, clave inválida…)."""
 
 
 # ---------------------------------------------------------------- LLM (tool use)
@@ -79,8 +78,6 @@ TOOLS = [
 
 
 # ---------------------------------------------------------------- Gemini (REST)
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-
 
 def to_gemini_schema(schema: dict) -> dict:
     """JSON Schema (formato Anthropic) → subconjunto de OpenAPI que acepta Gemini.
@@ -126,48 +123,19 @@ def parse_gemini(data: dict) -> tuple[str, dict | str]:
     return "text", text or "No entendí la instrucción."
 
 
-GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-_TRANSITORIOS = {500, 502, 503, 504}
-_EXCLUIR = ("lite", "image", "tts", "live", "audio", "thinking", "embedding", "robotics")
-
-
-def ordenar_modelos_flash(models: list[dict]) -> list[str]:
-    """Modelos 'flash' aptos para generateContent, del mejor al peor.
-
-    Estables antes que preview/experimentales; dentro de cada grupo, versión más alta primero.
-    """
-    candidatos = []
-    for m in models:
-        name = m.get("name", "").removeprefix("models/")
-        if "flash" not in name or any(x in name for x in _EXCLUIR):
-            continue
-        if "generateContent" not in m.get("supportedGenerationMethods", []):
-            continue
-        ver = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
-        inestable = any(x in name for x in ("preview", "exp"))
-        candidatos.append((not inestable, float(ver.group(1)) if ver else 0.0, name))
-    return [name for _, _, name in sorted(candidatos, reverse=True)]
-
-
-def elegir_modelo_flash(models: list[dict]) -> str | None:
-    ordenados = ordenar_modelos_flash(models)
-    return ordenados[0] if ordenados else None
-
-
 # ---------------------------------------------------------------- fachada
 class Interprete:
-    def __init__(self, cfg: Settings):
+    def __init__(self, cfg: Settings, gemini: GeminiClient | None = None):
         self._cfg = cfg
+        self._gemini: GeminiClient | None = None
         if cfg.anthropic_api_key:
             self.proveedor = "anthropic"
             self._claude = anthropic.AsyncAnthropic(api_key=cfg.anthropic_api_key.get_secret_value())
         elif cfg.gemini_api_key:
             self.proveedor = "gemini"
-            self._http = httpx.AsyncClient(
-                timeout=httpx.Timeout(cfg.gemini_timeout_s, connect=10.0)
+            self._gemini = gemini or GeminiClient(
+                cfg.gemini_api_key, cfg.gemini_model, cfg.gemini_timeout_s
             )
-            self._gemini_model = cfg.gemini_model
-            self._modelos_flash: list[str] | None = None
         else:
             raise RuntimeError("Configura ANTHROPIC_API_KEY o GEMINI_API_KEY en .env")
 
@@ -198,6 +166,7 @@ class Interprete:
         return "text", text or "No entendí la instrucción."
 
     async def _con_gemini(self, texto: str) -> tuple[str, dict | str]:
+        assert self._gemini is not None
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": [{"role": "user", "parts": [{"text": texto}]}],
@@ -205,81 +174,4 @@ class Interprete:
             "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
             "generationConfig": {"temperature": 0, "maxOutputTokens": 1024},
         }
-        probados: list[str] = []
-        modelo = self._gemini_model
-        try:
-            for _ in range(3):  # modelo actual + hasta 2 alternativas
-                probados.append(modelo)
-                try:
-                    return parse_gemini(await self._gemini_post_con_reintentos(modelo, body))
-                except httpx.HTTPStatusError as exc:
-                    code = exc.response.status_code
-                    if code != 404 and code not in _TRANSITORIOS:
-                        raise
-                    siguiente = await self._siguiente_modelo(probados)
-                    if not siguiente:
-                        raise
-                    if code == 404:  # el modelo no existe: el cambio es definitivo
-                        log.warning(
-                            "El modelo '%s' no existe; usando '%s'. Fija GEMINI_MODEL=%s en .env.",
-                            modelo, siguiente, siguiente,
-                        )
-                        self._gemini_model = siguiente
-                    else:  # saturado: alternativa solo para esta petición
-                        log.warning("'%s' sigue saturado (%s); probando '%s'.", modelo, code, siguiente)
-                    modelo = siguiente
-            raise LLMError("Gemini no está disponible ahora mismo; intenta en un minuto.")
-        except httpx.HTTPStatusError as exc:
-            code = exc.response.status_code
-            hint = {
-                400: "revisa la clave o el modelo",
-                403: "clave sin permisos",
-                404: "modelo inexistente: cambia GEMINI_MODEL",
-                429: "límite del plan gratuito, espera un momento",
-                503: "servicio saturado, intenta en un minuto",
-            }.get(code, "")
-            raise LLMError(f"Gemini respondió {code}" + (f" ({hint})" if hint else "")) from None
-        except httpx.TimeoutException:
-            raise LLMError("Gemini tardó demasiado en responder; intenta de nuevo.") from None
-        except httpx.HTTPError as exc:
-            raise LLMError(f"No pude contactar a Gemini: {type(exc).__name__}") from None
-
-    def _gemini_headers(self) -> dict[str, str]:
-        # La clave va en cabecera (no en la URL) para que no aparezca en logs
-        return {"x-goog-api-key": self._cfg.gemini_api_key.get_secret_value()}  # type: ignore[union-attr]
-
-    async def _gemini_post_con_reintentos(self, model: str, body: dict) -> dict:
-        """POST con 3 intentos y espera creciente ante errores transitorios (500/502/503/504)."""
-        for intento in range(1, 4):
-            try:
-                resp = await self._http.post(
-                    GEMINI_URL.format(model=model), json=body, headers=self._gemini_headers()
-                )
-                resp.raise_for_status()
-                return resp.json()
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code not in _TRANSITORIOS or intento == 3:
-                    raise
-                log.warning("Gemini %s en '%s' (intento %d/3); reintentando.",
-                            exc.response.status_code, model, intento)
-                await asyncio.sleep(1.5 * intento)
-            except httpx.TimeoutException:
-                if intento == 3:
-                    raise
-                log.warning("Gemini no respondió a tiempo en '%s' (intento %d/3); reintentando.",
-                            model, intento)
-                await asyncio.sleep(1.5 * intento)
-        raise AssertionError("inalcanzable")
-
-    async def _siguiente_modelo(self, probados: list[str]) -> str | None:
-        """Mejor modelo flash disponible que aún no se haya probado."""
-        if self._modelos_flash is None:
-            try:
-                resp = await self._http.get(
-                    GEMINI_MODELS_URL, params={"pageSize": 200}, headers=self._gemini_headers()
-                )
-                resp.raise_for_status()
-                self._modelos_flash = ordenar_modelos_flash(resp.json().get("models", []))
-            except httpx.HTTPError:
-                return None
-        return next((m for m in self._modelos_flash if m not in probados), None)
+        return parse_gemini(await self._gemini.generar(body))

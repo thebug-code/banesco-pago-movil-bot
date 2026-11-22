@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -91,10 +92,10 @@ async def test_gemini_404_se_resuelve_solo():
             "name": "consultar_tasa_bcv", "args": {}}}]}}]})
 
     it = Interprete(_cfg(gemini="g"))
-    it._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    it._gemini._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     kind, data = await it.interpretar("tasa")
     assert (kind, data["name"]) == ("tool", "consultar_tasa_bcv")
-    assert it._gemini_model == "gemini-3-flash"
+    assert it._gemini.model == "gemini-3-flash"
     assert llamadas[-1].endswith("gemini-3-flash:generateContent")
     # segunda llamada: ya no vuelve a listar modelos
     await it.interpretar("tasa")
@@ -105,12 +106,11 @@ async def test_gemini_404_se_resuelve_solo():
 async def test_gemini_503_reintenta_y_luego_usa_alternativa(monkeypatch):
     import httpx
 
-    import pagomovil.llm as llm
 
     async def sin_espera(_):
         pass
 
-    monkeypatch.setattr(llm.asyncio, "sleep", sin_espera)
+    monkeypatch.setattr(asyncio, "sleep", sin_espera)
     posts = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -125,26 +125,25 @@ async def test_gemini_503_reintenta_y_luego_usa_alternativa(monkeypatch):
         return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
 
     it = Interprete(_cfg(gemini="g"))
-    it._gemini_model = "gemini-3.8-flash"
-    it._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    it._gemini.model = "gemini-3.8-flash"
+    it._gemini._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     assert await it.interpretar("hola") == ("text", "ok")
     assert posts == ["gemini-3.8-flash:generateContent"] * 3 + ["gemini-2.5-flash:generateContent"]
-    assert it._gemini_model == "gemini-3.8-flash"  # la alternativa fue solo para esta petición
+    assert it._gemini.model == "gemini-3.8-flash"  # la alternativa fue solo para esta petición
 
 
 @pytest.mark.asyncio
 async def test_gemini_503_persistente_da_error_claro(monkeypatch):
     import httpx
 
-    import pagomovil.llm as llm
     from pagomovil.llm import LLMError
 
     async def sin_espera(_):
         pass
 
-    monkeypatch.setattr(llm.asyncio, "sleep", sin_espera)
+    monkeypatch.setattr(asyncio, "sleep", sin_espera)
     it = Interprete(_cfg(gemini="g"))
-    it._http = httpx.AsyncClient(transport=httpx.MockTransport(
+    it._gemini._http = httpx.AsyncClient(transport=httpx.MockTransport(
         lambda r: httpx.Response(200, json={"models": []}) if r.url.path.endswith("/models")
         else httpx.Response(503, json={})))
     with pytest.raises(LLMError, match="503.*saturado"):
@@ -155,13 +154,12 @@ async def test_gemini_503_persistente_da_error_claro(monkeypatch):
 async def test_gemini_timeout_se_reintenta(monkeypatch):
     import httpx
 
-    import pagomovil.llm as llm
     from pagomovil.llm import LLMError
 
     async def sin_espera(_):
         pass
 
-    monkeypatch.setattr(llm.asyncio, "sleep", sin_espera)
+    monkeypatch.setattr(asyncio, "sleep", sin_espera)
     intentos = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -171,7 +169,7 @@ async def test_gemini_timeout_se_reintenta(monkeypatch):
         return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
 
     it = Interprete(_cfg(gemini="g"))
-    it._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    it._gemini._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     assert await it.interpretar("hola") == ("text", "ok")  # 2 timeouts y luego responde
     assert len(intentos) == 3
 
@@ -179,6 +177,6 @@ async def test_gemini_timeout_se_reintenta(monkeypatch):
     it2 = Interprete(_cfg(gemini="g"))
     def siempre_lento(request):
         raise httpx.ReadTimeout("lento", request=request)
-    it2._http = httpx.AsyncClient(transport=httpx.MockTransport(siempre_lento))
+    it2._gemini._http = httpx.AsyncClient(transport=httpx.MockTransport(siempre_lento))
     with pytest.raises(LLMError, match="tardó demasiado"):
         await it2.interpretar("hola")
