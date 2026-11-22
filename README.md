@@ -42,6 +42,26 @@ Anthropic **o** de Gemini (AI Studio, plan gratuito). Con `BANESCO_HEADLESS=true
 
 `/tasa` tasa BCV · `/sincronizar` actualizar Pagos Frecuentes · `/cancelar` abortar la espera de la clave.
 
+## Despliegue en casa (24/7 con systemd)
+
+Pensado para un equipo siempre encendido en tu casa (PC, mini PC, Raspberry Pi): así el bot sale al banco
+con tu IP venezolana, sin túneles, y las credenciales no salen de tu red. *No lo despliegues en un VPS
+extranjero (Oracle, AWS…): Banesco bloquea pagos desde IP no local.*
+
+```bash
+scripts/install_service.sh                 # servicio de usuario: arranca con el equipo y se reinicia si falla
+scripts/install_service.sh --ruta-banco    # + mantiene la ruta del banco fuera de la VPN (pide sudo)
+journalctl --user -u pagomovil-bot -f      # logs
+systemctl --user restart pagomovil-bot     # tras cambiar .env
+scripts/install_service.sh --uninstall     # quitarlo
+```
+
+- El servicio fuerza `BANESCO_HEADLESS=true` (no hay pantalla) y crea los archivos con permisos `600`.
+- Detén cualquier instancia manual antes: dos bots con el mismo token se pisan en Telegram.
+- `--ruta-banco` solo hace falta si el equipo usa una VPN; instala una copia del script propiedad de root
+  y reaplica la ruta cada minuto, para que sobreviva a las reconexiones.
+- El equipo debe tener la hora correcta y la sesión de usuario con `linger` (el instalador lo activa).
+
 ## Notas
 
 - **VPN:** Banesco bloquea pagos desde IP no local. `scripts/banco_sin_vpn.sh` enruta solo el tráfico
@@ -54,6 +74,7 @@ Anthropic **o** de Gemini (AI Studio, plan gratuito). Con `BANESCO_HEADLESS=true
 
 ```
 src/pagomovil/  config · models · bcv_scraper · contacts · banesco_bot · llm · main
-scripts/        recon_banesco.py · banco_sin_vpn.sh
+scripts/        recon_banesco.py · banco_sin_vpn.sh · install_service.sh
+deploy/         unidades de systemd
 tests/
 ```
