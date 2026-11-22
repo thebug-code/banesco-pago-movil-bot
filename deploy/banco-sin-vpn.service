@@ -1,0 +1,10 @@
+[Unit]
+Description=Ruta de BanescoOnline fuera de la VPN
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Copia propiedad de root (la instala scripts/install_service.sh): root nunca ejecuta
+# un script que tu usuario pueda modificar.
+ExecStart=/usr/local/lib/pagomovil/banco_sin_vpn.sh on

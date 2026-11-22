@@ -1,0 +1,10 @@
+[Unit]
+Description=Reaplica la ruta del banco fuera de la VPN (sobrevive a reconexiones)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
