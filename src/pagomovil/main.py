@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import NetworkError
+from telegram.error import NetworkError, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -44,8 +44,10 @@ from .contacts import (
     load_frecuentes,
     save_frecuentes,
 )
+from .gemini import GeminiClient
 from .llm import Interprete, LLMError
 from .models import Contacto, PagoMovil
+from .voz import Transcriptor
 
 log = logging.getLogger("pagomovil")
 
@@ -104,7 +106,7 @@ def _cfg(app: Application) -> Settings:
 # ---------------------------------------------------------------- handlers
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Hola. Escríbeme algo como:\n«Haz un pago móvil a Anthony de 30 dólares a tasa BCV»\n\n"
+        "Hola. Escríbeme o mándame una nota de voz con algo como:\n«Haz un pago móvil a Anthony de 30 dólares a tasa BCV»\n\n"
         "/tasa – ver la tasa del BCV\n"
         "/sincronizar – actualizar tus pagos frecuentes de Banesco\n"
         "/cancelar – cancelar la espera de la clave dinámica"
@@ -153,7 +155,15 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text("Hay un pago en curso. Espera a que termine (o usa /cancelar).")
         return
 
-    # 2) Interpretar la instrucción con el LLM (solo ve este texto)
+    await _procesar_instruccion(update, ctx, texto)
+
+
+async def _procesar_instruccion(update: Update, ctx: ContextTypes.DEFAULT_TYPE, texto: str) -> None:
+    """Interpreta una instrucción (escrita, o transcrita de una nota de voz) y prepara el pago."""
+    app = ctx.application
+    msg = update.message
+
+    # Interpretar con el LLM (solo ve este texto)
     await msg.chat.send_action("typing")
     try:
         interprete: Interprete = app.bot_data["llm"]
@@ -173,6 +183,60 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     await _preparar_pago(update, ctx, args)
+
+
+async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Nota de voz → transcripción → mismo flujo que el texto (con el 'Entendí: …' a la vista)."""
+    app, st, cfg = ctx.application, _state(ctx.application), _cfg(ctx.application)
+    msg = update.message
+
+    # La clave dinámica se acepta SOLO por texto: una nota de voz con dígitos queda en el chat
+    fut = st["otp_future"]
+    if fut and not fut.done():
+        await msg.reply_text("La clave dinámica envíala escrita, no por voz.")
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        return
+
+    if st["lock"].locked():
+        await msg.reply_text("Hay un pago en curso. Espera a que termine (o usa /cancelar).")
+        return
+
+    stt: Transcriptor | None = app.bot_data.get("stt")
+    if stt is None:
+        await msg.reply_text("Para entender notas de voz necesito GEMINI_API_KEY en el .env.")
+        return
+
+    voz = msg.voice
+    if voz.duration and voz.duration > cfg.voice_max_seconds:
+        await msg.reply_text(f"Esa nota es muy larga (máximo {cfg.voice_max_seconds} s). Hazla más corta.")
+        return
+    if voz.file_size and voz.file_size > 2_000_000:
+        await msg.reply_text("Ese audio pesa demasiado.")
+        return
+
+    await msg.chat.send_action("typing")
+    try:
+        archivo = await voz.get_file()
+        audio = bytes(await archivo.download_as_bytearray())
+        texto = await stt.transcribir(audio, voz.mime_type or "audio/ogg")
+    except LLMError as exc:
+        log.error("Error transcribiendo audio: %s", exc)
+        await msg.reply_text(f"No pude transcribir el audio: {exc}")
+        return
+    except TelegramError as exc:
+        log.error("Error descargando el audio: %s", type(exc).__name__)
+        await msg.reply_text("No pude descargar el audio. Intenta de nuevo.")
+        return
+
+    if not texto:
+        await msg.reply_text("No te entendí. Repítelo o escríbelo.")
+        return
+
+    await msg.reply_text(f"🎙 Entendí: «{texto}»")  # así detectas un error de transcripción
+    await _procesar_instruccion(update, ctx, texto)
 
 
 async def _sincronizar_frecuentes(app: Application) -> list[Contacto]:
@@ -413,8 +477,13 @@ def main() -> None:
     )
     app.add_error_handler(on_error)
     app.bot_data["cfg"] = cfg
-    interprete = Interprete(cfg)
+    gemini = (
+        GeminiClient(cfg.gemini_api_key, cfg.gemini_model, cfg.gemini_timeout_s)
+        if cfg.gemini_api_key else None
+    )
+    interprete = Interprete(cfg, gemini)
     app.bot_data["llm"] = interprete
+    app.bot_data["stt"] = Transcriptor(gemini) if gemini else None
     log.info("Intérprete de instrucciones: %s", interprete.proveedor)
     _state(app)
 
@@ -424,6 +493,7 @@ def main() -> None:
     app.add_handler(CommandHandler("cancelar", cmd_cancelar, filters=only_me))
     app.add_handler(CommandHandler("sincronizar", cmd_sincronizar, filters=only_me))
     app.add_handler(MessageHandler(only_me & filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(only_me & filters.VOICE, on_voice))
     app.add_handler(CallbackQueryHandler(on_button))
 
     log.info("Bot iniciado. Esperando mensajes de %s.", cfg.telegram_allowed_user_id)
