@@ -11,6 +11,7 @@ import os
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, SecretStr
@@ -37,6 +38,25 @@ class BCVSettings(BaseModel):
     timeout_s: float = 15.0
 
 
+OtpMethod = Literal["dinamica", "email"]
+
+
+def _otp_method(name: str, default: str = "dinamica") -> OtpMethod:
+    raw = os.getenv(name, default).strip().lower()
+    if raw in {"dinamica", "clave_dinamica", "telegram"}:
+        return "dinamica"
+    if raw in {"email", "correo", "gmail"}:
+        return "email"
+    raise RuntimeError(f"{name} inválido ({raw!r}): usa 'dinamica' o 'email'.")
+
+
+class GmailSettings(BaseModel):
+    credentials_file: Path = ROOT_DIR / "gmail_credentials.json"
+    token_file: Path = ROOT_DIR / "gmail_token.json"
+    sender: str = "Notificacion@banesco.com"
+    poll_interval_s: float = 3.0
+
+
 class BanescoSettings(BaseModel):
     username: SecretStr
     password: SecretStr
@@ -47,7 +67,9 @@ class BanescoSettings(BaseModel):
     storage_state: Path
     # Marca "equipo de uso frecuente" en el login (así el banco recuerda el dispositivo)
     trust_device: bool = True
-    # Segundos que el bot espera a que respondas con la clave dinámica
+    # "dinamica" = te pide la clave por Telegram | "email" = la lee de Gmail automáticamente
+    otp_method: OtpMethod = "dinamica"
+    # Segundos máximos de espera por la clave (en Telegram o en Gmail)
     otp_timeout_s: int = 180
 
 
@@ -70,6 +92,7 @@ class Settings(BaseModel):
     max_usd_per_payment: Decimal = Decimal("200")
     max_ves_per_payment: Decimal = Decimal("20000")
     bcv: BCVSettings
+    gmail: GmailSettings = Field(default_factory=GmailSettings)
     banesco: BanescoSettings = Field(repr=False)
 
 
@@ -115,6 +138,12 @@ def get_settings() -> Settings:
         max_usd_per_payment=Decimal(os.getenv("MAX_USD_PER_PAYMENT", "200")),
         max_ves_per_payment=Decimal(os.getenv("MAX_VES_PER_PAYMENT", "20000")),
         bcv=load_bcv_settings(),
+        gmail=GmailSettings(
+            credentials_file=_path("GMAIL_CREDENTIALS_FILE", "gmail_credentials.json"),
+            token_file=_path("GMAIL_TOKEN_FILE", "gmail_token.json"),
+            sender=os.getenv("GMAIL_SENDER", "Notificacion@banesco.com").strip() or "Notificacion@banesco.com",
+            poll_interval_s=float(os.getenv("GMAIL_POLL_INTERVAL_S", "3")),
+        ),
         banesco=BanescoSettings(
             username=SecretStr(_require("BANESCO_USERNAME")),
             password=SecretStr(_require("BANESCO_PASSWORD")),
@@ -123,6 +152,7 @@ def get_settings() -> Settings:
             timeout_ms=int(os.getenv("BANESCO_TIMEOUT_MS", "30000")),
             storage_state=_path("BANESCO_STORAGE_STATE", "data/state/banesco_state.json"),
             trust_device=_env_bool("BANESCO_TRUST_DEVICE", True),
+            otp_method=_otp_method("BANESCO_OTP_METHOD", "dinamica"),
             otp_timeout_s=int(os.getenv("OTP_TIMEOUT_S", "180")),
         ),
     )

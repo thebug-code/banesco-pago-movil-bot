@@ -9,5 +9,7 @@ __pycache__/
 .pytest_cache/
 credentials.txt
 *.credentials
+gmail_credentials.json
+gmail_token.json
 data/
 .vscode/

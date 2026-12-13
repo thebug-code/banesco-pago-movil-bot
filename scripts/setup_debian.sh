@@ -40,7 +40,7 @@ else
 fi
 mkdir -p data/state data/comprobantes
 chmod 700 data
-chmod 600 .env contactos.json 2>/dev/null || true
+chmod 600 .env contactos.json gmail_token.json gmail_credentials.json 2>/dev/null || true
 [[ -f credentials.txt ]] && chmod 600 credentials.txt
 
 paso "Prueba: configuración"

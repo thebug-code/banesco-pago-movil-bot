@@ -33,6 +33,12 @@ die()  { printf '\033[1;31mError:\033[0m %s\n' "$*" >&2; exit 1; }
 [[ -f "$SRC/.env" ]]            || die "falta $SRC/.env (cópialo desde tu PC o desde .env.example y rellénalo)."
 [[ -f "$SRC/contactos.json" ]]  || die "falta $SRC/contactos.json (cp contactos.example.json contactos.json)."
 grep -qE '^TELEGRAM_BOT_TOKEN=.+' "$SRC/.env" || die "TELEGRAM_BOT_TOKEN está vacío en .env."
+if grep -qiE '^BANESCO_OTP_METHOD=(email|correo|gmail)\s*$' "$SRC/.env"; then
+  TOKEN_REL="$(grep -E '^GMAIL_TOKEN_FILE=' "$SRC/.env" | tail -1 | cut -d= -f2- | tr -d '[:space:]')"
+  TOKEN_REL="${TOKEN_REL:-gmail_token.json}"
+  [[ -f "$SRC/$TOKEN_REL" ]] \
+    || die "BANESCO_OTP_METHOD=email pero falta $SRC/$TOKEN_REL (genéralo en tu PC con scripts/auth_gmail.py)."
+fi
 
 # --- Paquetes de Termux ---
 paso "Actualizando Termux e instalando proot-distro y tmux"

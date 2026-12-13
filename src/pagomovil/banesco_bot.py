@@ -28,6 +28,7 @@ import asyncio
 import logging
 import random
 import re
+import time
 import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -56,7 +57,7 @@ P2P_FRAME_NAME = "embedded"
 P2P_FRAME = f"iframe[name='{P2P_FRAME_NAME}']"
 MAX_OTP_ATTEMPTS = 2  # un reintento por si te equivocas al teclear; más arriesga bloqueo
 
-AskOtp = Callable[[int], Awaitable[str]]  # recibe nº de intento, devuelve la clave dinámica
+AskOtp = Callable[[int, float], Awaitable[str]]  # (nº intento, epoch al pulsar Pagar) → clave
 Notify = Callable[[str], Awaitable[None]]
 
 
@@ -134,6 +135,7 @@ class BanescoSession:
         self.page: Page
         self.logged_in = False
         self.otp_submitted = False
+        self.otp_requested_at: float = 0.0
         self.last_dialog: str | None = None
 
     # -- ciclo de vida
@@ -479,6 +481,7 @@ class BanescoSession:
                         f"La confirmación del banco no muestra el {nombre} esperado; "
                         "se aborta antes de pagar."
                     )
+            self.otp_requested_at = time.time()
             await _click(f.locator("#butonPago"))
 
     # ------------------------------------------- pagos frecuentes (solo lectura)
@@ -513,8 +516,9 @@ class BanescoSession:
         async with self._step("pantalla de clave dinámica"):
             await f.locator("#otp").wait_for(state="visible")
 
+        since_ts = self.otp_requested_at or time.time()
         for attempt in range(1, MAX_OTP_ATTEMPTS + 1):
-            raw = await ask_otp(attempt)  # ← pausa: el bot de Telegram la pide y espera
+            raw = await ask_otp(attempt, since_ts)  # ← pausa: Telegram o lectura automática de Gmail
             otp = _digits(raw)
             if not 4 <= len(otp) <= 8:
                 if attempt == MAX_OTP_ATTEMPTS:

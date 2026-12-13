@@ -12,8 +12,9 @@ en Telegram, con confirmación humana en cada pago.
 2. Un LLM (Claude o Gemini) solo **interpreta el texto** y devuelve `{contacto, monto, moneda}`.
 3. El contacto se busca en `contactos.json`, luego en tus **Pagos Frecuentes** de Banesco; la tasa sale de bcv.org.ve.
 4. El bot te muestra el resumen (beneficiario, cédula, banco, tasa, USD y total en Bs) y un botón **Confirmar Pago**.
-5. Al confirmar, Playwright inicia sesión, llena (o selecciona de frecuentes) el formulario y se detiene en la
-   **clave dinámica**: el bot te la pide por Telegram, la escribe y borra tu mensaje.
+5. Al confirmar, Playwright inicia sesión, llena (o selecciona de frecuentes) el formulario y obtiene la clave:
+   - **`BANESCO_OTP_METHOD=dinamica`** *(por defecto)*: el bot te pide la Clave Dinámica por Telegram, la escribe y borra tu mensaje.
+   - **`BANESCO_OTP_METHOD=email`**: el bot espera el correo de Banesco (*Clave de Operaciones Especiales*) vía Gmail API y completa el pago sin intervención extra (si no llega a tiempo, aborta).
 6. Te envía el comprobante (captura del recibo).
 
 ## Seguridad
@@ -53,6 +54,21 @@ el resumen y el botón de confirmación.
   gratuito, Google puede usar el contenido para mejorar sus productos. Si prefieres no enviar tu voz, usa texto.
 - **La clave dinámica solo se acepta escrita:** si mandas una nota de voz mientras el bot la espera, la
   rechaza y la borra del chat.
+
+## Clave por correo automático (Gmail)
+
+Si configuraste Banesco para enviarte la **Clave de Operaciones Especiales** por correo (`Notificacion@banesco.com`):
+
+1. Coloca tu archivo OAuth de Google Cloud (`Desktop app`) en `gmail_credentials.json` y autoriza una vez en tu PC:
+   ```bash
+   PYTHONPATH=src .venv/bin/python scripts/auth_gmail.py
+   ```
+   *(Consejo: en Google Cloud Console → **OAuth consent screen**, pasa la app de "Testing" a **"In production"** para que el `refresh_token` no caduque a los 7 días).*
+2. Activa el modo correo en `.env`:
+   ```env
+   BANESCO_OTP_METHOD=email
+   ```
+3. Si despliegas en Termux, empaqueta el proyecto después de generar `gmail_token.json`: el archivo viajará incluido con permisos `600`.
 
 ## Despliegue en casa (24/7 con systemd)
 
@@ -105,8 +121,14 @@ pagomovil start | logs | stop | restart | status
 ## Estructura
 
 ```
-src/pagomovil/  config · models · bcv_scraper · contacts · banesco_bot · gemini · llm · voz · main
-scripts/        recon_banesco.py · banco_sin_vpn.sh · install_service.sh
+src/pagomovil/  config · models · bcv_scraper · contacts · banesco_bot · gemini · gmail_otp · llm · voz · main
+scripts/        recon_banesco.py · auth_gmail.py · banco_sin_vpn.sh · install_service.sh · setup_termux.sh
 deploy/         unidades de systemd
 tests/
 ```
+
+## Legal
+
+- [Política de Privacidad](https://github.com/thebug-code/banesco-pago-movil-bot/blob/main/PRIVACY.md) (`PRIVACY.md`)
+- [Condiciones del Servicio](https://github.com/thebug-code/banesco-pago-movil-bot/blob/main/TERMS.md) (`TERMS.md`)
+

@@ -45,6 +45,7 @@ from .contacts import (
     save_frecuentes,
 )
 from .gemini import GeminiClient
+from .gmail_otp import GmailOtpReader
 from .llm import Interprete, LLMError
 from .models import Contacto, PagoMovil
 from .voz import Transcriptor
@@ -94,6 +95,7 @@ def _state(app: Application) -> dict:
     d = app.bot_data
     d.setdefault("pendientes", {})  # token → Pendiente
     d.setdefault("otp_future", None)
+    d.setdefault("otp_task", None)
     d.setdefault("lock", asyncio.Lock())
     d.setdefault("tareas", set())
     return d
@@ -105,11 +107,18 @@ def _cfg(app: Application) -> Settings:
 
 # ---------------------------------------------------------------- handlers
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    metodo = (
+        "📧 Clave por correo (automático)"
+        if _cfg(ctx.application).banesco.otp_method == "email"
+        else "🔐 Clave Dinámica por Telegram"
+    )
     await update.message.reply_text(
-        "Hola. Escríbeme o mándame una nota de voz con algo como:\n«Haz un pago móvil a Anthony de 30 dólares a tasa BCV»\n\n"
+        "Hola. Escríbeme o mándame una nota de voz con algo como:\n"
+        "«Haz un pago móvil a Anthony de 30 dólares a tasa BCV»\n\n"
+        f"Método activo: {metodo}\n\n"
         "/tasa – ver la tasa del BCV\n"
         "/sincronizar – actualizar tus pagos frecuentes de Banesco\n"
-        "/cancelar – cancelar la espera de la clave dinámica"
+        "/cancelar – cancelar la espera de la clave"
     )
 
 
@@ -118,9 +127,14 @@ async def cmd_tasa(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_cancelar(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    fut = _state(ctx.application)["otp_future"]
+    st = _state(ctx.application)
+    fut = st["otp_future"]
+    task: asyncio.Task | None = st["otp_task"]
     if fut and not fut.done():
         fut.set_exception(OtpTimeout("Cancelado por el usuario."))
+        await update.message.reply_text("Cancelado.")
+    elif task and not task.done():
+        task.cancel()
         await update.message.reply_text("Cancelado.")
     else:
         await update.message.reply_text("No hay nada que cancelar.")
@@ -397,7 +411,7 @@ async def _run_payment(app: Application, chat_id: int, pago: PagoMovil) -> None:
     async def notify(text: str) -> None:
         await _enviar(app.bot.send_message, chat_id, text)
 
-    async def ask_otp(attempt: int) -> str:
+    async def ask_otp_telegram(attempt: int, _since_ts: float) -> str:
         fut = asyncio.get_running_loop().create_future()
         st["otp_future"] = fut
         if attempt == 1:
@@ -416,6 +430,32 @@ async def _run_payment(app: Application, chat_id: int, pago: PagoMovil) -> None:
             raise OtpTimeout("No recibí la clave dinámica a tiempo.") from None
         finally:
             st["otp_future"] = None
+
+    async def ask_otp_email(attempt: int, since_ts: float) -> str:
+        if attempt > 1:
+            raise BanescoError("El banco rechazó la clave leída del correo; se aborta por seguridad.")
+        gmail_reader: GmailOtpReader = app.bot_data["gmail_otp"]
+        await _enviar(
+            app.bot.send_message,
+            chat_id,
+            f"📧 Esperando la <b>Clave de Operaciones Especiales</b> en tu correo "
+            f"(máx. {cfg.banesco.otp_timeout_s} s)…\n/cancelar para abortar.",
+            parse_mode="HTML",
+        )
+        task = asyncio.create_task(
+            gmail_reader.esperar_codigo(since_ts=since_ts, timeout_s=cfg.banesco.otp_timeout_s)
+        )
+        st["otp_task"] = task
+        try:
+            codigo = await task
+        except asyncio.CancelledError:
+            raise OtpTimeout("Cancelado por el usuario.") from None
+        finally:
+            st["otp_task"] = None
+        await notify("📨 Clave recibida por correo. Completando el pago…")
+        return codigo
+
+    ask_otp = ask_otp_email if cfg.banesco.otp_method == "email" else ask_otp_telegram
 
     async with st["lock"]:
         try:
@@ -484,7 +524,11 @@ def main() -> None:
     interprete = Interprete(cfg, gemini)
     app.bot_data["llm"] = interprete
     app.bot_data["stt"] = Transcriptor(gemini) if gemini else None
-    log.info("Intérprete de instrucciones: %s", interprete.proveedor)
+    if cfg.banesco.otp_method == "email":
+        gmail_reader = GmailOtpReader(cfg.gmail)
+        gmail_reader.validar_archivo_token()
+        app.bot_data["gmail_otp"] = gmail_reader
+    log.info("Intérprete de instrucciones: %s | Método OTP: %s", interprete.proveedor, cfg.banesco.otp_method)
     _state(app)
 
     only_me = filters.User(user_id=cfg.telegram_allowed_user_id)
