@@ -74,6 +74,26 @@ scripts/install_service.sh --uninstall     # quitarlo
   y reaplica la ruta cada minuto, para que sobreviva a las reconexiones.
 - El equipo debe tener la hora correcta y la sesión de usuario con `linger` (el instalador lo activa).
 
+## Despliegue en un teléfono Android (Termux)
+
+Playwright no corre nativo en Android, así que el bot va dentro de Debian con `proot-distro`.
+Requisitos: teléfono ARM64, ~3 GB libres, 4 GB de RAM recomendados, Termux **de F-Droid** (no Play Store).
+
+```bash
+# En la PC: empaquetar (incluye .env y contactos.json; pásalo por cable, no por chat/nube)
+cd .. && tar czf ~/pagomovil-bot.tgz --exclude=pagomovil-bot/{.venv,.git,.pytest_cache,.vscode,data} \
+    --exclude=__pycache__ pagomovil-bot
+
+# En Termux (con el .tgz copiado a Descargas)
+termux-setup-storage
+tar xzf ~/storage/downloads/pagomovil-bot.tgz -C ~ && rm ~/storage/downloads/pagomovil-bot.tgz
+cd ~/pagomovil-bot && bash scripts/setup_termux.sh          # --boot para arrancar al encender (Termux:Boot)
+pagomovil start | logs | stop | restart | status
+```
+
+- Quita la optimización de batería a Termux y no uses VPN para él (Banesco exige IP venezolana).
+- `install_service.sh` y `banco_sin_vpn.sh` no aplican en Android (no hay systemd ni root).
+
 ## Notas
 
 - **VPN:** Banesco bloquea pagos desde IP no local. `scripts/banco_sin_vpn.sh` enruta solo el tráfico
