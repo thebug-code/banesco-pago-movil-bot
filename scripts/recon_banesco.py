@@ -66,6 +66,8 @@ def dump_frame(frame: Frame) -> dict:
 
 def dump_page(page: Page, label: str) -> None:
     OUT.mkdir(parents=True, exist_ok=True)
+    # Drena eventos CDP pendientes (iframes adjuntados/navegados mientras `input()` bloqueaba)
+    page.wait_for_timeout(400)
     stamp = datetime.now().strftime("%H%M%S")
     slug = re.sub(r"\W+", "_", label).strip("_") or "pantalla"
     base = OUT / f"{stamp}_{slug}"

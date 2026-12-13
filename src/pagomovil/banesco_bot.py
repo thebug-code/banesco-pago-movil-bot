@@ -55,6 +55,18 @@ LOGIN_URL = "https://www.banesconline.com/mantis/Website/Login.aspx"
 LOGIN_FRAME = "#ctl00_cp_frmAplicacion"
 P2P_FRAME_NAME = "embedded"
 P2P_FRAME = f"iframe[name='{P2P_FRAME_NAME}']"
+# En Clave Dinámica tras pulsar Pagar sale directo #otp + #acceptar.
+# En Contingencia (Clave de Operaciones Especiales por correo) Banesco muestra PRIMERO una pantalla
+# informativa ("Consulte en su correo electrónico…") sin inputs y con botón "Aceptar", y tras pulsarlo
+# pasa a la pantalla con el campo de clave ("Ingrese su Clave de Operaciones Especiales:").
+OTP_INPUT_SEL = (
+    "#otp, input:not([type='hidden']):not([type='submit']):not([type='button'])"
+    ":not([type='reset']):not([type='checkbox']):not([type='radio']):not([type='image']):not([readonly])"
+)
+OTP_SUBMIT_SEL = (
+    "#acceptar, #aceptar, button:has-text('Aceptar'), input[value='Aceptar'], "
+    "a:has-text('Aceptar'), button[type='submit'], input[type='submit']"
+)
 MAX_OTP_ATTEMPTS = 2  # un reintento por si te equivocas al teclear; más arriesga bloqueo
 
 AskOtp = Callable[[int, float], Awaitable[str]]  # (nº intento, epoch al pulsar Pagar) → clave
@@ -510,11 +522,55 @@ class BanescoSession:
                 await _pause(0.3, 0.6)
         return filas
 
-    # --------------------------------------------- 5. clave dinámica + recibo
+    async def _wait_recibo(self, timeout_ms: int) -> bool:
+        f = self._p2p
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_ms / 1000
+        while loop.time() < deadline:
+            fr = self.page.frame(name=P2P_FRAME_NAME)
+            if fr and "recibo" in fr.url.lower():
+                return True
+            try:
+                if await f.locator("#print_btn").is_visible():
+                    return True
+            except PWTimeout:
+                pass
+            await asyncio.sleep(0.4)
+        return False
+
+    async def _esperar_pantalla_clave(self, otp_box: Locator, submit_btn: Locator) -> None:
+        """Llega al campo de clave, pasando antes por el aviso 'Consulte en su correo…' si aparece."""
+        f = self._p2p
+        await f.locator("#butonPago").wait_for(state="hidden")
+
+        clicked_aviso = False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.cfg.timeout_ms / 1000
+        while loop.time() < deadline:
+            if await otp_box.is_visible():
+                return
+            if not clicked_aviso:
+                texto = _norm(await self._p2p_text())
+                if (
+                    ("consulte en su correo" in texto or "clave de operaciones especiales" in texto)
+                    and not await otp_box.is_visible()
+                    and await submit_btn.is_visible()
+                ):
+                    clicked_aviso = True
+                    log.info("Aviso de Clave de Operaciones Especiales detectado: pulsando 'Aceptar'.")
+                    await _click(submit_btn)
+                    await asyncio.sleep(0.6)
+                    continue
+            await asyncio.sleep(0.4)
+        raise PWTimeout("No apareció el campo para ingresar la clave.")
+
+    # --------------------------------------------- 5. clave dinámica / contingencia + recibo
     async def ingresar_otp_y_recibo(self, ask_otp: AskOtp) -> PagoResultado:
         f = self._p2p
-        async with self._step("pantalla de clave dinámica"):
-            await f.locator("#otp").wait_for(state="visible")
+        otp_box = f.locator(OTP_INPUT_SEL).first
+        submit_btn = f.locator(OTP_SUBMIT_SEL).first
+        async with self._step("pantalla de clave dinámica / operaciones especiales"):
+            await self._esperar_pantalla_clave(otp_box, submit_btn)
 
         since_ts = self.otp_requested_at or time.time()
         for attempt in range(1, MAX_OTP_ATTEMPTS + 1):
@@ -522,25 +578,25 @@ class BanescoSession:
             otp = _digits(raw)
             if not 4 <= len(otp) <= 8:
                 if attempt == MAX_OTP_ATTEMPTS:
-                    raise BanescoError("La clave dinámica recibida no tiene un formato válido.")
+                    raise BanescoError("La clave recibida no tiene un formato válido.")
                 continue
 
-            async with self._step("enviar clave dinámica"):
-                await _type(f.locator("#otp"), otp)
+            async with self._step("enviar clave"):
+                await _type(otp_box, otp)
                 self.otp_submitted = True  # desde aquí el pago podría haberse ejecutado
-                await _click(f.locator("#acceptar"))
+                await _click(submit_btn)
 
-            if await self._wait_p2p_url("recibo", min(self.cfg.timeout_ms, 25_000)):
+            if await self._wait_recibo(max(self.cfg.timeout_ms, 30_000)):
                 break
             # Si seguimos en la pantalla de la clave, fue rechazada
-            if await f.locator("#otp").is_visible() and attempt < MAX_OTP_ATTEMPTS:
+            if await otp_box.is_visible() and attempt < MAX_OTP_ATTEMPTS:
                 self.otp_submitted = False
-                log.warning("Clave dinámica rechazada; reintento %d.", attempt + 1)
+                log.warning("Clave rechazada; reintento %d.", attempt + 1)
                 continue
             await self._debug_shot("otp_sin_recibo")
             raise BanescoError(
-                "El banco no mostró el recibo tras la clave dinámica.",
-                maybe_paid=self.otp_submitted and not await f.locator("#otp").is_visible(),
+                "El banco no mostró el recibo tras enviar la clave.",
+                maybe_paid=self.otp_submitted and not await otp_box.is_visible(),
             )
 
         return await self._leer_recibo()
