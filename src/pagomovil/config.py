@@ -76,7 +76,11 @@ class BanescoSettings(BaseModel):
 class Settings(BaseModel):
     telegram_token: SecretStr
     telegram_allowed_user_id: int
-    # Al menos una de las dos claves es obligatoria; Anthropic tiene prioridad
+    # Al menos una clave de LLM es obligatoria; prioridad: OpenRouter → Anthropic → Gemini
+    openrouter_api_key: SecretStr | None = None
+    openrouter_model: str = "google/gemini-2.5-flash"
+    openrouter_vision_model: str = "openai/gpt-4o"
+    openrouter_timeout_s: float = 60.0
     anthropic_api_key: SecretStr | None = None
     anthropic_model: str = "claude-haiku-5-5"
     gemini_api_key: SecretStr | None = None
@@ -126,6 +130,12 @@ def get_settings() -> Settings:
     return Settings(
         telegram_token=SecretStr(_require("TELEGRAM_BOT_TOKEN")),
         telegram_allowed_user_id=int(_require("TELEGRAM_ALLOWED_USER_ID")),
+        openrouter_api_key=_optional_secret("OPENROUTER_API_KEY"),
+        openrouter_model=os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash").strip() or "google/gemini-2.5-flash",
+        openrouter_vision_model=(
+            os.getenv("OPENROUTER_VISION_MODEL", "openai/gpt-4o").strip() or "openai/gpt-4o"
+        ),
+        openrouter_timeout_s=float(os.getenv("OPENROUTER_TIMEOUT_S", "60")),
         anthropic_api_key=_optional_secret("ANTHROPIC_API_KEY"),
         anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5"),
         gemini_api_key=_optional_secret("GEMINI_API_KEY"),

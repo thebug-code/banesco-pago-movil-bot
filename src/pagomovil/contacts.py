@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import json
 import logging
+import os
 import unicodedata
 from pathlib import Path
 
@@ -32,8 +33,44 @@ def _norm(s: str) -> str:
 
 
 def load_contacts(path: Path) -> list[Contacto]:
+    if not path.exists():
+        return []
     data = json.loads(path.read_text(encoding="utf-8"))
-    return [Contacto.model_validate(c) for c in data["contactos"]]
+    return [Contacto.model_validate(c) for c in data.get("contactos", [])]
+
+
+def contact_exists(contacto: Contacto, contacts: list[Contacto]) -> Contacto | None:
+    """Devuelve el contacto ya guardado si coincide cédula, teléfono y banco."""
+    clave = (contacto.cedula, contacto.telefono, contacto.banco_codigo)
+    for c in contacts:
+        if (c.cedula, c.telefono, c.banco_codigo) == clave:
+            return c
+    return None
+
+
+def save_contact(path: Path, nuevo: Contacto) -> tuple[bool, Contacto]:
+    """Agrega `nuevo` a `contactos.json` de forma atómica (permisos 600).
+
+    Devuelve `(agregado, contacto)`: si ya existía la misma combinación cédula+teléfono+banco,
+    devuelve `(False, existente)` sin duplicarlo.
+    """
+    actuales = load_contacts(path)
+    if existente := contact_exists(nuevo, actuales):
+        return False, existente
+
+    actuales.append(nuevo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(
+            {"contactos": [c.model_dump() for c in actuales]},
+            fh,
+            ensure_ascii=False,
+            indent=2,
+        )
+    tmp.replace(path)
+    return True, nuevo
 
 
 def find_contact(query: str, contacts: list[Contacto]) -> Contacto:

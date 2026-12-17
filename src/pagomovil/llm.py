@@ -1,13 +1,12 @@
 """Intérprete de instrucciones: convierte texto libre en una llamada a herramienta.
 
 Proveedores (se elige según las claves del `.env`):
-  1. Anthropic (Claude) si hay ANTHROPIC_API_KEY.
-  2. Google Gemini (plan gratuito de AI Studio) si no hay clave de Anthropic pero sí GEMINI_API_KEY.
+  1. OpenRouter si hay OPENROUTER_API_KEY (permite elegir modelo de texto e imagen aparte).
+  2. Anthropic (Claude) si hay ANTHROPIC_API_KEY.
+  3. Google Gemini (plan gratuito de AI Studio) si hay GEMINI_API_KEY.
 
-Seguridad: el modelo solo recibe el TEXTO de tu instrucción. Nunca ve credenciales, contactos,
-cédulas, teléfonos ni la clave dinámica.
-Nota de privacidad: con el plan gratuito de Gemini, Google puede usar los prompts para mejorar sus
-productos; aquí solo viajan frases como «paga 10 bolívares a Luis».
+Seguridad: el modelo nunca ve credenciales bancarias, preguntas de seguridad, token de Gmail
+ni la clave dinámica.
 """
 
 from __future__ import annotations
@@ -23,33 +22,39 @@ from .gemini import (  # noqa: F401  (se reexportan para el resto del paquete y 
     elegir_modelo_flash,
     ordenar_modelos_flash,
 )
+from .openrouter import OpenRouterClient
 
 log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------- LLM (tool use)
 SYSTEM_PROMPT = """\
-Eres el intérprete de instrucciones de un asistente personal de pagos. Tu única tarea es \
-convertir la instrucción del usuario en una llamada a herramienta.
+Eres el intérprete de instrucciones de un asistente personal de Pago Móvil (Venezuela). Tu única \
+tarea es convertir la instrucción del usuario en una llamada a herramienta.
 
 Reglas:
-- Si pide un pago móvil con contacto y monto, llama a `preparar_pago_movil`.
+- Si pide pagar a un contacto guardado (solo da un nombre/alias y el monto), llama a `preparar_pago_movil`.
+- Si pide hacer un pago móvil indicando DATOS DIRECTOS (cédula o RIF, teléfono y banco, más el monto), \
+llama a `preparar_pago_directo`.
+  * Si la cédula no trae letra delante, déjala tal cual o con "V" (el sistema la normaliza).
+  * Pon `guardar_contacto: true` solo si además pide guardar/agregar esa persona.
+- Si pide AGREGAR o GUARDAR una persona/contacto nuevo (sin pedir pagar ahora), llama a `agregar_contacto`.
 - `moneda` es "USD" si el monto está en dólares ($, dólares, usd) y "VES" si está en bolívares \
-(Bs, bolívares, bs). Si no se indica la moneda, NO llames herramientas y pregúntala.
+(Bs, bolívares, bs). Si pide pagar pero no indica la moneda, NO llames herramientas y pregúntala.
 - `tasa`: "bcv" si moneda es USD y pide tasa BCV u oficial; "no_aplica" si moneda es VES; \
 "otra" si menciona otra tasa (paralelo, Binance, etc.). Con USD sin tasa indicada, usa "bcv".
 - Si solo pregunta por la tasa del dólar, llama a `consultar_tasa_bcv`.
-- No inventes nombres ni montos. Si falta el contacto o el monto, NO llames herramientas: \
-responde en una frase pidiendo el dato que falta.
-- `contacto` es el nombre tal cual lo dijo el usuario, sin la palabra "pago" ni "a".
+- No inventes datos, cédulas, teléfonos, bancos ni montos. Si falta algún dato obligatorio, NO llames \
+herramientas: responde en una frase corta pidiendo el dato que falta.
+- En `preparar_pago_movil`, `contacto` es el nombre tal cual lo dijo el usuario, sin "pago" ni "a".
 - Responde siempre en español."""
 
 TOOLS = [
     {
         "name": "preparar_pago_movil",
         "description": (
-            "Prepara un Pago Móvil (siempre se paga en bolívares) a un contacto. El monto puede "
-            "venir en USD (se convierte con la tasa BCV) o directamente en VES."
+            "Prepara un Pago Móvil (siempre se paga en bolívares) a un contacto guardado por nombre. "
+            "El monto puede venir en USD (se convierte con la tasa BCV) o directamente en VES."
         ),
         "strict": True,
         "input_schema": {
@@ -65,6 +70,51 @@ TOOLS = [
                 },
             },
             "required": ["contacto", "monto", "moneda", "tasa", "concepto"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "preparar_pago_directo",
+        "description": (
+            "Prepara un Pago Móvil usando datos bancarios explícitos (cédula/RIF, teléfono y banco) "
+            "proporcionados directamente en el mensaje, sin necesidad de tener el contacto guardado."
+        ),
+        "strict": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "cedula": {"type": "string", "description": "Cédula o RIF (p. ej. V12345678, J401234567 o solo dígitos)."},
+                "telefono": {"type": "string", "description": "Teléfono móvil venezolano (p. ej. 04141234567)."},
+                "banco": {"type": "string", "description": "Nombre o código de 4 dígitos del banco (p. ej. Mercantil, 0105, BDV)."},
+                "nombre": {"type": "string", "description": "Nombre del beneficiario si se mencionó; si no, cadena vacía."},
+                "monto": {"type": "number", "description": "Monto en la moneda indicada."},
+                "moneda": {"type": "string", "enum": ["USD", "VES"]},
+                "tasa": {"type": "string", "enum": ["bcv", "otra", "no_aplica"]},
+                "concepto": {"type": "string", "description": "Concepto del pago; cadena vacía si no se indicó."},
+                "guardar_contacto": {"type": "boolean", "description": "true si el usuario pidió además guardar el contacto."},
+            },
+            "required": ["cedula", "telefono", "banco", "nombre", "monto", "moneda", "tasa", "concepto", "guardar_contacto"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "agregar_contacto",
+        "description": "Guarda una persona/beneficiario nuevo en contactos.json para futuros pagos.",
+        "strict": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "nombre": {"type": "string", "description": "Nombre del contacto a guardar."},
+                "alias": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Apodos opcionales (lista vacía si no hay).",
+                },
+                "cedula": {"type": "string", "description": "Cédula o RIF (V/E/J/G/R + dígitos, o solo dígitos)."},
+                "telefono": {"type": "string", "description": "Teléfono móvil venezolano (11 dígitos)."},
+                "banco": {"type": "string", "description": "Nombre o código de 4 dígitos del banco."},
+            },
+            "required": ["nombre", "alias", "cedula", "telefono", "banco"],
             "additionalProperties": False,
         },
     },
@@ -94,6 +144,8 @@ def to_gemini_schema(schema: dict) -> dict:
             out["type"] = str(value).upper()
         elif key == "properties":
             out["properties"] = {k: to_gemini_schema(v) for k, v in value.items()}
+        elif key == "items" and isinstance(value, dict):
+            out["items"] = to_gemini_schema(value)
         else:
             out[key] = value
     return out
@@ -125,10 +177,25 @@ def parse_gemini(data: dict) -> tuple[str, dict | str]:
 
 # ---------------------------------------------------------------- fachada
 class Interprete:
-    def __init__(self, cfg: Settings, gemini: GeminiClient | None = None):
+    def __init__(
+        self,
+        cfg: Settings,
+        gemini: GeminiClient | None = None,
+        openrouter: OpenRouterClient | None = None,
+    ):
         self._cfg = cfg
         self._gemini: GeminiClient | None = None
-        if cfg.anthropic_api_key:
+        self._openrouter: OpenRouterClient | None = None
+        or_key = getattr(cfg, "openrouter_api_key", None)
+        if openrouter is not None or or_key:
+            self.proveedor = "openrouter"
+            self._openrouter = openrouter or OpenRouterClient(
+                or_key,
+                getattr(cfg, "openrouter_model", "google/gemini-2.5-flash"),
+                getattr(cfg, "openrouter_vision_model", "openai/gpt-4o"),
+                getattr(cfg, "openrouter_timeout_s", 60.0),
+            )
+        elif cfg.anthropic_api_key:
             self.proveedor = "anthropic"
             self._claude = anthropic.AsyncAnthropic(api_key=cfg.anthropic_api_key.get_secret_value())
         elif cfg.gemini_api_key:
@@ -137,10 +204,13 @@ class Interprete:
                 cfg.gemini_api_key, cfg.gemini_model, cfg.gemini_timeout_s
             )
         else:
-            raise RuntimeError("Configura ANTHROPIC_API_KEY o GEMINI_API_KEY en .env")
+            raise RuntimeError("Configura OPENROUTER_API_KEY, ANTHROPIC_API_KEY o GEMINI_API_KEY en .env")
 
     async def interpretar(self, texto: str) -> tuple[str, dict | str]:
         """Devuelve ("tool", {"name":..., "input":...}) o ("text", respuesta)."""
+        if self.proveedor == "openrouter":
+            assert self._openrouter is not None
+            return await self._openrouter.interpretar_texto(SYSTEM_PROMPT, texto, TOOLS)
         if self.proveedor == "anthropic":
             return await self._con_claude(texto)
         return await self._con_gemini(texto)

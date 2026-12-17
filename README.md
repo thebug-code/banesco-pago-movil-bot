@@ -8,8 +8,12 @@ en Telegram, con confirmación humana en cada pago.
 
 ## Cómo funciona
 
-1. Escribes **o dices por voz** al bot: *«Haz un pago móvil a Luis de 30 dólares a tasa BCV»* o *«paga 10 bolívares a Luis»*.
-2. Un LLM (Claude o Gemini) solo **interpreta el texto** y devuelve `{contacto, monto, moneda}`.
+1. Escribes, **dices por voz** o **mandas una foto/captura** al bot:
+   - Contacto guardado: *«Haz un pago móvil a Luis de 30 dólares a tasa BCV»* o *«paga 10 bolívares a Luis»*.
+   - Datos directos: *«Paga 15$ a 0414-1234567 25.123.456 Mercantil»* (si la cédula no trae letra, asume `V`; admite `V/E/J/G/R`).
+   - Foto o captura en cualquier formato (cartel de comercio, WhatsApp, factura): con el monto en la foto, en el pie de foto o en un mensaje siguiente.
+   - Agregar persona: *«Agrega a María: 0412-1234567, V25123456, Banesco»* o con el botón **💾 Guardar contacto**.
+2. Un LLM (OpenRouter —con modelo independiente para texto e imagen—, Claude o Gemini) interpreta la instrucción o extrae los datos; cédula, teléfono y banco se validan localmente contra el catálogo oficial de BanescoOnline.
 3. El contacto se busca en `contactos.json`, luego en tus **Pagos Frecuentes** de Banesco; la tasa sale de bcv.org.ve.
 4. El bot te muestra el resumen (beneficiario, cédula, banco, tasa, USD y total en Bs) y un botón **Confirmar Pago**.
 5. Al confirmar, Playwright inicia sesión, llena (o selecciona de frecuentes) el formulario y obtiene la clave:
@@ -41,7 +45,7 @@ Anthropic **o** de Gemini (AI Studio, plan gratuito). Con `BANESCO_HEADLESS=true
 
 ## Comandos del bot
 
-`/tasa` tasa BCV · `/sincronizar` actualizar Pagos Frecuentes · `/cancelar` abortar la espera de la clave.
+`/tasa` tasa BCV · `/contactos` contactos guardados · `/sincronizar` actualizar Pagos Frecuentes · `/cancelar` abortar espera actual.
 
 ## Notas de voz
 

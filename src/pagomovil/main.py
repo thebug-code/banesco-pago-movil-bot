@@ -33,21 +33,26 @@ from telegram.ext import (
     filters,
 )
 
+from .bancos import construir_contacto
 from .banesco_bot import BanescoError, OtpTimeout, ejecutar_pago_movil, leer_pagos_frecuentes
 from .bcv_scraper import BCVError, get_bcv_rate, usd_to_ves
 from .config import Settings, get_settings
 from .contacts import (
     ContactoAmbiguo,
     ContactoNoEncontrado,
+    contact_exists,
     find_contact,
     load_contacts,
     load_frecuentes,
+    save_contact,
     save_frecuentes,
 )
+from .escaner import EscanerImagen, parsear_monto_seguimiento
 from .gemini import GeminiClient
 from .gmail_otp import GmailOtpReader
 from .llm import Interprete, LLMError
 from .models import Contacto, PagoMovil
+from .openrouter import OpenRouterClient
 from .voz import Transcriptor
 
 log = logging.getLogger("pagomovil")
@@ -94,6 +99,9 @@ class Pendiente:
 def _state(app: Application) -> dict:
     d = app.bot_data
     d.setdefault("pendientes", {})  # token → Pendiente
+    d.setdefault("guardables", {})  # token → (Contacto, nombre_explicito, expira)
+    d.setdefault("borrador_contacto", None)  # (Contacto, nombre_explicito, guardar, expira)
+    d.setdefault("pendiente_nombre", None)  # (Contacto, expira)
     d.setdefault("otp_future", None)
     d.setdefault("otp_task", None)
     d.setdefault("lock", asyncio.Lock())
@@ -113,17 +121,37 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         else "🔐 Clave Dinámica por Telegram"
     )
     await update.message.reply_text(
-        "Hola. Escríbeme o mándame una nota de voz con algo como:\n"
-        "«Haz un pago móvil a Anthony de 30 dólares a tasa BCV»\n\n"
+        "Hola. Puedes:\n"
+        "• Escribir o mandar nota de voz: «Haz un pago móvil a Anthony de 30 dólares a tasa BCV»\n"
+        "• Pagar a datos directos: «Paga 15$ a 0414-1234567 V25123456 Mercantil»\n"
+        "• Enviar una foto/captura con los datos de Pago Móvil (con el monto en la foto, en el pie o en el siguiente mensaje)\n"
+        "• Agregar una persona: «Agrega a María: 0412-1234567, 25123456, Banesco»\n\n"
         f"Método activo: {metodo}\n\n"
         "/tasa – ver la tasa del BCV\n"
+        "/contactos – ver tus contactos guardados\n"
         "/sincronizar – actualizar tus pagos frecuentes de Banesco\n"
-        "/cancelar – cancelar la espera de la clave"
+        "/cancelar – cancelar la espera actual"
     )
 
 
 async def cmd_tasa(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await _responder_tasa(update)
+
+
+async def cmd_contactos(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg = _cfg(ctx.application)
+    lista = load_contacts(cfg.contacts_file)
+    if not lista:
+        await update.message.reply_text(
+            "No tienes contactos guardados aún.\n"
+            "Escríbeme algo como «Agrega a María: 0414-1234567, V25123456, Mercantil» o manda una foto con sus datos."
+        )
+        return
+    lineas = ["<b>Contactos guardados:</b>\n"]
+    for c in lista:
+        apodos = f" <i>({', '.join(html.escape(a) for a in c.alias)})</i>" if c.alias else ""
+        lineas.append(f"• <b>{html.escape(c.nombre)}</b>{apodos} — {html.escape(c.banco_nombre)} ({c.banco_codigo})")
+    await update.message.reply_text("\n".join(lineas), parse_mode="HTML")
 
 
 async def cmd_cancelar(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -135,6 +163,10 @@ async def cmd_cancelar(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Cancelado.")
     elif task and not task.done():
         task.cancel()
+        await update.message.reply_text("Cancelado.")
+    elif st["borrador_contacto"] is not None or st["pendiente_nombre"] is not None:
+        st["borrador_contacto"] = None
+        st["pendiente_nombre"] = None
         await update.message.reply_text("Cancelado.")
     else:
         await update.message.reply_text("No hay nada que cancelar.")
@@ -174,10 +206,57 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def _procesar_instruccion(update: Update, ctx: ContextTypes.DEFAULT_TYPE, texto: str) -> None:
     """Interpreta una instrucción (escrita, o transcrita de una nota de voz) y prepara el pago."""
-    app = ctx.application
+    app, st, cfg = ctx.application, _state(ctx.application), _cfg(ctx.application)
     msg = update.message
+    ahora = time.monotonic()
 
-    # Interpretar con el LLM (solo ve este texto)
+    # 1) ¿Está respondiendo con el nombre para guardar un contacto recién escaneado?
+    pend_nom = st["pendiente_nombre"]
+    if pend_nom is not None:
+        contacto_pend, expira = pend_nom
+        st["pendiente_nombre"] = None
+        if ahora <= expira:
+            nombre_limpio = re.sub(r"\s+", " ", texto).strip()[:60]
+            if nombre_limpio and not re.search(r"\b(paga|pago|dolar|bs|bolivar|tasa)\b", nombre_limpio, re.I):
+                contacto_nom = contacto_pend.model_copy(update={"nombre": nombre_limpio})
+                agregado, guardado = save_contact(cfg.contacts_file, contacto_nom)
+                if agregado:
+                    await msg.reply_text(
+                        f"💾 Contacto guardado: <b>{html.escape(guardado.nombre)}</b> "
+                        f"({html.escape(guardado.cedula)} · {html.escape(guardado.banco_nombre)} · "
+                        f"{guardado.telefono_prefijo}-{guardado.telefono_local})",
+                        parse_mode="HTML",
+                    )
+                else:
+                    await msg.reply_text(
+                        f"ℹ️ Esos datos ya estaban guardados como <b>{html.escape(guardado.nombre)}</b>.",
+                        parse_mode="HTML",
+                    )
+                return
+
+    # 2) ¿Mandó antes una imagen con datos sin monto y ahora indica el monto?
+    borrador = st["borrador_contacto"]
+    if borrador is not None:
+        contacto_b, nombre_exp, guardar_b, expira = borrador
+        if ahora > expira:
+            st["borrador_contacto"] = None
+        elif parsed := parsear_monto_seguimiento(texto):
+            st["borrador_contacto"] = None
+            monto_b, moneda_b, tasa_b, concepto_b = parsed
+            await _crear_y_mostrar_resumen(
+                app,
+                msg,
+                contacto_b,
+                monto=monto_b,
+                moneda=moneda_b,
+                tasa=tasa_b,
+                concepto=concepto_b,
+                nombre_explicito=nombre_exp,
+                guardar_contacto=guardar_b,
+            )
+            return
+
+    # 3) Interpretar con el LLM
     await msg.chat.send_action("typing")
     try:
         interprete: Interprete = app.bot_data["llm"]
@@ -194,6 +273,12 @@ async def _procesar_instruccion(update: Update, ctx: ContextTypes.DEFAULT_TYPE, 
     name, args = data["name"], data["input"]  # type: ignore[index]
     if name == "consultar_tasa_bcv":
         await _responder_tasa(update)
+        return
+    if name == "preparar_pago_directo":
+        await _preparar_pago_directo(update, ctx, args)
+        return
+    if name == "agregar_contacto":
+        await _agregar_contacto(update, ctx, args)
         return
 
     await _preparar_pago(update, ctx, args)
@@ -253,6 +338,134 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await _procesar_instruccion(update, ctx, texto)
 
 
+async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Escanea una foto/captura en cualquier formato (JPG, PNG, WebP…) para pagar o guardar contacto."""
+    app, st, cfg = ctx.application, _state(ctx.application), _cfg(ctx.application)
+    msg = update.message
+
+    fut = st["otp_future"]
+    if fut and not fut.done():
+        await msg.reply_text("La clave dinámica envíala escrita, no como imagen.")
+        return
+    if st["lock"].locked():
+        await msg.reply_text("Hay un pago en curso. Espera a que termine (o usa /cancelar).")
+        return
+
+    escaner: EscanerImagen | None = app.bot_data.get("escaner")
+    if escaner is None:
+        await msg.reply_text("No tengo ningún modelo de visión configurado para leer imágenes.")
+        return
+
+    if msg.photo:
+        foto = msg.photo[-1]
+        mime = "image/jpeg"
+        size = foto.file_size
+        getter = foto.get_file
+    elif msg.document and (msg.document.mime_type or "").startswith("image/"):
+        mime = msg.document.mime_type or "image/jpeg"
+        size = msg.document.file_size
+        getter = msg.document.get_file
+    else:
+        await msg.reply_text("Solo puedo escanear archivos de imagen (JPG, PNG, WebP…).")
+        return
+
+    if size and size > 10_000_000:
+        await msg.reply_text("Esa imagen pesa demasiado (máximo 10 MB).")
+        return
+
+    await msg.chat.send_action("typing")
+    try:
+        archivo = await getter()
+        imagen = bytes(await archivo.download_as_bytearray())
+    except TelegramError as exc:
+        log.error("Error descargando la imagen: %s", type(exc).__name__)
+        await msg.reply_text("No pude descargar la imagen. Intenta de nuevo.")
+        return
+
+    caption = (msg.caption or "").strip()
+    try:
+        res = await escaner.escanear(imagen, mime, caption)
+    except ValueError as exc:
+        await msg.reply_text(
+            f"⚠️ No pude validar todos los datos de Pago Móvil en la imagen:\n{exc}\n\n"
+            "Asegúrate de que se vean claramente cédula/RIF, teléfono y banco (o indícamelo por texto)."
+        )
+        return
+    except LLMError as exc:
+        log.error("Error escaneando imagen (%s): %s", escaner.proveedor, exc)
+        await msg.reply_text(f"No pude analizar la imagen: {exc}")
+        return
+
+    c = res.contacto
+    if res.intencion == "agregar_contacto":
+        if res.nombre_explicito:
+            agregado, guardado = save_contact(cfg.contacts_file, c)
+            if agregado:
+                await msg.reply_text(
+                    f"💾 Contacto guardado: <b>{html.escape(guardado.nombre)}</b>\n"
+                    f"🪪 {html.escape(guardado.cedula)} · 🏦 {html.escape(guardado.banco_nombre)} ({guardado.banco_codigo}) · "
+                    f"📱 {guardado.telefono_prefijo}-{guardado.telefono_local}",
+                    parse_mode="HTML",
+                )
+            else:
+                await msg.reply_text(
+                    f"ℹ️ Esos datos ya estaban guardados como <b>{html.escape(guardado.nombre)}</b>.",
+                    parse_mode="HTML",
+                )
+        else:
+            st["pendiente_nombre"] = (c, time.monotonic() + CONFIRM_TTL_S)
+            await msg.reply_text(
+                "📷 <b>Datos detectados:</b>\n"
+                f"🪪 <b>Cédula:</b> {html.escape(c.cedula)}\n"
+                f"🏦 <b>Banco:</b> {html.escape(c.banco_nombre)} ({c.banco_codigo})\n"
+                f"📱 <b>Teléfono:</b> {c.telefono_prefijo}-{c.telefono_local}\n\n"
+                "¿Con qué nombre quieres guardarlo? Escríbelo ahora (o /cancelar).",
+                parse_mode="HTML",
+            )
+        return
+
+    # Intención de pago: si ya viene monto + moneda, muestra el resumen directo; si no, pide el monto
+    if res.monto is not None and res.moneda is not None:
+        await _crear_y_mostrar_resumen(
+            app,
+            msg,
+            c,
+            monto=res.monto,
+            moneda=res.moneda,
+            tasa=res.tasa or ("bcv" if res.moneda == "USD" else "no_aplica"),
+            concepto=res.concepto,
+            nombre_explicito=res.nombre_explicito,
+            guardar_contacto=res.guardar_contacto,
+        )
+        return
+
+    st["borrador_contacto"] = (c, res.nombre_explicito, res.guardar_contacto, time.monotonic() + CONFIRM_TTL_S)
+    kb = None
+    if contact_exists(c, load_contacts(cfg.contacts_file)) is None:
+        save_tok = secrets.token_hex(6)
+        st["guardables"][save_tok] = (c, res.nombre_explicito, time.monotonic() + CONFIRM_TTL_S)
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("💾 Solo guardar contacto", callback_data=f"save:{save_tok}")]]
+        )
+
+    nota_monto = (
+        f"\nDetecté el monto <b>{fmt_num(res.monto)}</b>, pero no pude confirmar si es en dólares o bolívares."
+        if res.monto is not None
+        else ""
+    )
+    await msg.reply_text(
+        "📷 <b>Datos de Pago Móvil validados:</b>\n\n"
+        f"👤 <b>Beneficiario:</b> {html.escape(c.nombre)}\n"
+        f"🪪 <b>Cédula:</b> {html.escape(c.cedula)}\n"
+        f"🏦 <b>Banco:</b> {html.escape(c.banco_nombre)} ({c.banco_codigo})\n"
+        f"📱 <b>Teléfono:</b> {c.telefono_prefijo}-{c.telefono_local}"
+        f"{nota_monto}\n\n"
+        "Indícame el monto por texto o nota de voz (ej. «15 dólares» o «500 bs»), o usa /cancelar.",
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+
+
 async def _sincronizar_frecuentes(app: Application) -> list[Contacto]:
     """Lee los pagos frecuentes de BanescoOnline y actualiza la caché local."""
     st, cfg = _state(app), _cfg(app)
@@ -297,26 +510,91 @@ async def cmd_sincronizar(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     await update.message.reply_text(f"✅ {len(lista)} pagos frecuentes guardados.")
 
 
+async def _crear_y_mostrar_resumen(
+    app: Application,
+    msg,
+    contacto: Contacto,
+    *,
+    monto: Decimal,
+    moneda: str,
+    tasa: str,
+    concepto: str,
+    nombre_explicito: bool = True,
+    guardar_contacto: bool = False,
+) -> None:
+    """Valida monto/moneda/tasa, calcula BCV si aplica y muestra la tarjeta de confirmación."""
+    st, cfg = _state(app), _cfg(app)
+
+    if moneda not in ("USD", "VES"):
+        await msg.reply_text("¿El monto es en dólares o en bolívares?")
+        return
+    if moneda == "USD" and tasa != "bcv":
+        await msg.reply_text("Por ahora solo manejo la tasa oficial del BCV.")
+        return
+
+    tope = cfg.max_usd_per_payment if moneda == "USD" else cfg.max_ves_per_payment
+    if monto <= 0 or monto > tope:
+        await msg.reply_text(f"Monto fuera de rango (máximo {fmt_num(tope)} {moneda} por pago).")
+        return
+
+    rate = None
+    if moneda == "USD":
+        try:
+            rate = await get_bcv_rate(cfg.bcv)
+        except BCVError as exc:
+            await msg.reply_text(f"No pude obtener la tasa del BCV, no continúo: {exc}")
+            return
+
+    concepto_limpio = re.sub(r"\s+", " ", concepto).strip()[:30] or "pago"
+    pago = PagoMovil(
+        contacto=contacto,
+        monto_usd=monto if rate else None,
+        tasa_bcv=rate.usd if rate else None,
+        monto_ves=usd_to_ves(monto, rate.usd) if rate else monto,
+        concepto=concepto_limpio,
+    )
+
+    nota_guardado = ""
+    ya_existe = contact_exists(contacto, load_contacts(cfg.contacts_file))
+    if guardar_contacto and nombre_explicito and ya_existe is None:
+        agregado, guardado = save_contact(cfg.contacts_file, contacto)
+        if agregado:
+            ya_existe = guardado
+            nota_guardado = f"\n\n💾 <i>Guardado en contactos como {html.escape(guardado.nombre)}.</i>"
+
+    token = secrets.token_hex(6)
+    st["pendientes"][token] = Pendiente(pago, time.monotonic() + CONFIRM_TTL_S)
+    filas_kb = [
+        [
+            InlineKeyboardButton("✅ Confirmar Pago", callback_data=f"ok:{token}"),
+            InlineKeyboardButton("✖️ Cancelar", callback_data=f"no:{token}"),
+        ]
+    ]
+    if ya_existe is None:
+        save_tok = secrets.token_hex(6)
+        st["guardables"][save_tok] = (contacto, nombre_explicito, time.monotonic() + CONFIRM_TTL_S)
+        filas_kb.append([InlineKeyboardButton("💾 Guardar contacto", callback_data=f"save:{save_tok}")])
+
+    fecha, fuente = (f"{rate.fetched_on:%d/%m/%Y}", rate.source) if rate else ("", "")
+    await msg.reply_text(
+        resumen(pago, fecha, fuente) + nota_guardado,
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(filas_kb),
+    )
+
+
 async def _preparar_pago(update: Update, ctx: ContextTypes.DEFAULT_TYPE, args: dict) -> None:
-    app, st, cfg = ctx.application, _state(ctx.application), _cfg(ctx.application)
+    app = ctx.application
     msg = update.message
 
     moneda = args.get("moneda")
     if moneda not in ("USD", "VES"):
         await msg.reply_text("¿El monto es en dólares o en bolívares?")
         return
-    if moneda == "USD" and args.get("tasa") != "bcv":
-        await msg.reply_text("Por ahora solo manejo la tasa oficial del BCV.")
-        return
-
     try:
         monto = Decimal(str(args["monto"])).quantize(Decimal("0.01"))
     except (InvalidOperation, KeyError):
         await msg.reply_text("No entendí el monto.")
-        return
-    tope = cfg.max_usd_per_payment if moneda == "USD" else cfg.max_ves_per_payment
-    if monto <= 0 or monto > tope:
-        await msg.reply_text(f"Monto fuera de rango (máximo {fmt_num(tope)} {moneda} por pago).")
         return
 
     try:
@@ -331,33 +609,86 @@ async def _preparar_pago(update: Update, ctx: ContextTypes.DEFAULT_TYPE, args: d
         await msg.reply_text(f"No pude revisar tus pagos frecuentes en Banesco: {exc}")
         return
 
-    rate = None
-    if moneda == "USD":
-        try:
-            rate = await get_bcv_rate(cfg.bcv)
-        except BCVError as exc:
-            await msg.reply_text(f"No pude obtener la tasa del BCV, no continúo: {exc}")
-            return
-
-    concepto = re.sub(r"\s+", " ", args.get("concepto", "")).strip()[:30] or "pago"
-    pago = PagoMovil(
-        contacto=contacto,
-        monto_usd=monto if rate else None,
-        tasa_bcv=rate.usd if rate else None,
-        monto_ves=usd_to_ves(monto, rate.usd) if rate else monto,
-        concepto=concepto,
+    await _crear_y_mostrar_resumen(
+        app,
+        msg,
+        contacto,
+        monto=monto,
+        moneda=moneda,
+        tasa=str(args.get("tasa") or ("bcv" if moneda == "USD" else "no_aplica")),
+        concepto=str(args.get("concepto") or ""),
     )
 
-    token = secrets.token_hex(6)
-    st["pendientes"][token] = Pendiente(pago, time.monotonic() + CONFIRM_TTL_S)
-    kb = InlineKeyboardMarkup(
-        [[
-            InlineKeyboardButton("✅ Confirmar Pago", callback_data=f"ok:{token}"),
-            InlineKeyboardButton("✖️ Cancelar", callback_data=f"no:{token}"),
-        ]]
+
+async def _preparar_pago_directo(update: Update, ctx: ContextTypes.DEFAULT_TYPE, args: dict) -> None:
+    msg = update.message
+    nombre_raw = str(args.get("nombre") or "").strip()
+    try:
+        contacto = construir_contacto(
+            cedula=str(args.get("cedula") or ""),
+            telefono=str(args.get("telefono") or ""),
+            banco=str(args.get("banco") or ""),
+            nombre=nombre_raw,
+        )
+    except ValueError as exc:
+        await msg.reply_text(f"⚠️ Faltan datos o hay un error en los datos del Pago Móvil:\n{exc}")
+        return
+
+    try:
+        monto = Decimal(str(args["monto"])).quantize(Decimal("0.01"))
+    except (InvalidOperation, KeyError):
+        await msg.reply_text("No entendí el monto.")
+        return
+
+    moneda = str(args.get("moneda") or "")
+    await _crear_y_mostrar_resumen(
+        ctx.application,
+        msg,
+        contacto,
+        monto=monto,
+        moneda=moneda,
+        tasa=str(args.get("tasa") or ("bcv" if moneda == "USD" else "no_aplica")),
+        concepto=str(args.get("concepto") or ""),
+        nombre_explicito=bool(nombre_raw),
+        guardar_contacto=bool(args.get("guardar_contacto", False)),
     )
-    fecha, fuente = (f"{rate.fetched_on:%d/%m/%Y}", rate.source) if rate else ("", "")
-    await msg.reply_text(resumen(pago, fecha, fuente), parse_mode="HTML", reply_markup=kb)
+
+
+async def _agregar_contacto(update: Update, ctx: ContextTypes.DEFAULT_TYPE, args: dict) -> None:
+    cfg = _cfg(ctx.application)
+    msg = update.message
+    nombre = str(args.get("nombre") or "").strip()
+    if not nombre:
+        await msg.reply_text("Indícame con qué nombre quieres guardar a esa persona.")
+        return
+    raw_alias = args.get("alias") or []
+    alias = [str(a) for a in raw_alias] if isinstance(raw_alias, list) else []
+    try:
+        contacto = construir_contacto(
+            cedula=str(args.get("cedula") or ""),
+            telefono=str(args.get("telefono") or ""),
+            banco=str(args.get("banco") or ""),
+            nombre=nombre,
+            alias=alias,
+        )
+    except ValueError as exc:
+        await msg.reply_text(f"⚠️ No pude guardar el contacto porque faltan o hay datos inválidos:\n{exc}")
+        return
+
+    agregado, guardado = save_contact(cfg.contacts_file, contacto)
+    if agregado:
+        await msg.reply_text(
+            f"💾 Contacto guardado: <b>{html.escape(guardado.nombre)}</b>\n"
+            f"🪪 <b>Cédula:</b> {html.escape(guardado.cedula)}\n"
+            f"🏦 <b>Banco:</b> {html.escape(guardado.banco_nombre)} ({guardado.banco_codigo})\n"
+            f"📱 <b>Teléfono:</b> {guardado.telefono_prefijo}-{guardado.telefono_local}",
+            parse_mode="HTML",
+        )
+    else:
+        await msg.reply_text(
+            f"ℹ️ Esos datos ya estaban guardados en contactos como <b>{html.escape(guardado.nombre)}</b>.",
+            parse_mode="HTML",
+        )
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -368,6 +699,31 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await q.answer()
 
     accion, _, token = (q.data or "").partition(":")
+    if accion == "save":
+        item = st["guardables"].pop(token, None)
+        if item is None or time.monotonic() > item[2]:
+            await q.message.reply_text("Esa opción para guardar ya caducó.")
+            return
+        contacto, nombre_explicito, _ = item
+        if nombre_explicito:
+            agregado, guardado = save_contact(cfg.contacts_file, contacto)
+            if agregado:
+                await q.message.reply_text(
+                    f"💾 Contacto guardado: <b>{html.escape(guardado.nombre)}</b>",
+                    parse_mode="HTML",
+                )
+            else:
+                await q.message.reply_text(
+                    f"ℹ️ Ya estaba guardado como <b>{html.escape(guardado.nombre)}</b>.",
+                    parse_mode="HTML",
+                )
+        else:
+            st["pendiente_nombre"] = (contacto, time.monotonic() + CONFIRM_TTL_S)
+            await q.message.reply_text(
+                "¿Con qué nombre quieres guardar a esta persona? Escríbelo ahora (o /cancelar)."
+            )
+        return
+
     pend: Pendiente | None = st["pendientes"].pop(token, None)  # un solo uso
     if pend is None:
         await q.edit_message_reply_markup(None)
@@ -517,27 +873,43 @@ def main() -> None:
     )
     app.add_error_handler(on_error)
     app.bot_data["cfg"] = cfg
+    openrouter = (
+        OpenRouterClient(
+            cfg.openrouter_api_key,
+            cfg.openrouter_model,
+            cfg.openrouter_vision_model,
+            cfg.openrouter_timeout_s,
+        )
+        if cfg.openrouter_api_key else None
+    )
     gemini = (
         GeminiClient(cfg.gemini_api_key, cfg.gemini_model, cfg.gemini_timeout_s)
         if cfg.gemini_api_key else None
     )
-    interprete = Interprete(cfg, gemini)
+    interprete = Interprete(cfg, gemini=gemini, openrouter=openrouter)
+    escaner = EscanerImagen(cfg, openrouter=openrouter, gemini=gemini)
     app.bot_data["llm"] = interprete
+    app.bot_data["escaner"] = escaner
     app.bot_data["stt"] = Transcriptor(gemini) if gemini else None
     if cfg.banesco.otp_method == "email":
         gmail_reader = GmailOtpReader(cfg.gmail)
         gmail_reader.validar_archivo_token()
         app.bot_data["gmail_otp"] = gmail_reader
-    log.info("Intérprete de instrucciones: %s | Método OTP: %s", interprete.proveedor, cfg.banesco.otp_method)
+    log.info(
+        "Intérprete: %s | Visión: %s (%s) | Método OTP: %s",
+        interprete.proveedor, escaner.proveedor, escaner.modelo, cfg.banesco.otp_method,
+    )
     _state(app)
 
     only_me = filters.User(user_id=cfg.telegram_allowed_user_id)
     app.add_handler(CommandHandler("start", cmd_start, filters=only_me))
     app.add_handler(CommandHandler("tasa", cmd_tasa, filters=only_me))
+    app.add_handler(CommandHandler("contactos", cmd_contactos, filters=only_me))
     app.add_handler(CommandHandler("cancelar", cmd_cancelar, filters=only_me))
     app.add_handler(CommandHandler("sincronizar", cmd_sincronizar, filters=only_me))
     app.add_handler(MessageHandler(only_me & filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(only_me & filters.VOICE, on_voice))
+    app.add_handler(MessageHandler(only_me & (filters.PHOTO | filters.Document.IMAGE), on_photo))
     app.add_handler(CallbackQueryHandler(on_button))
 
     log.info("Bot iniciado. Esperando mensajes de %s.", cfg.telegram_allowed_user_id)
